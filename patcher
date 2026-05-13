@@ -1,0 +1,311 @@
+#!/bin/zsh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+BUILD="$ROOT/build/SolariumFallback.dylib"
+ENTITLEMENTS="$ROOT/entitlements.plist"
+BACKUP_ROOT="$HOME/Library/Application Support/SolariumFallbackPatcher/Backups"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE'
+usage:
+  ./patcher plan /Applications/App.app
+  ./patcher install /Applications/App.app
+  ./patcher uninstall /Applications/App.app
+USAGE
+  exit 2
+}
+
+require_app() {
+  local app="$1"
+  [[ -d "$app" ]] || die "not an app bundle: $app"
+  [[ -f "$app/Contents/Info.plist" ]] || die "missing Info.plist: $app"
+}
+
+bundle_executable_name() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$1/Contents/Info.plist"
+}
+
+bundle_identifier() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null || basename "$1" .app
+}
+
+bundle_version() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+current_executable() {
+  local app="$1"
+  local executable="$2"
+  echo "$app/Contents/MacOS/$executable"
+}
+
+real_executable() {
+  local app="$1"
+  local executable="$2"
+  echo "$app/Contents/MacOS/$executable.real"
+}
+
+analysis_executable() {
+  local app="$1"
+  local executable="$2"
+  local real
+  real="$(real_executable "$app" "$executable")"
+  if [[ -f "$real" ]]; then
+    echo "$real"
+  else
+    current_executable "$app" "$executable"
+  fi
+}
+
+resolve_dependency() {
+  local app="$1"
+  local loader_dir="$2"
+  local dep="$3"
+  case "$dep" in
+    @executable_path/*)
+      echo "$app/Contents/MacOS/${dep#@executable_path/}"
+      ;;
+    @loader_path/*)
+      echo "$loader_dir/${dep#@loader_path/}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+detect_extra_dylibs() {
+  local app="$1"
+  local executable_path="$2"
+  local loader_dir
+  loader_dir="$(dirname "$executable_path")"
+
+  otool -L "$executable_path" 2>/dev/null |
+    while IFS= read -r line; do
+      local dep resolved
+      dep="$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*\([^[:space:]]*\).*/\1/p')"
+      [[ -n "$dep" ]] || continue
+      [[ "$dep" == "$executable_path:" ]] && continue
+
+      resolved="$(resolve_dependency "$app" "$loader_dir" "$dep" 2>/dev/null || true)"
+      [[ -n "$resolved" ]] || continue
+      [[ -f "$resolved" ]] || continue
+      [[ "$resolved" == "$app/Contents/MacOS/"* ]] || continue
+      [[ "$resolved" == *.dylib ]] || continue
+      [[ "$(basename "$resolved")" == "SolariumFallback.dylib" ]] && continue
+      printf '%s\n' "$resolved"
+    done | awk '!seen[$0]++'
+}
+
+detect_launcher_dylibs() {
+  local app="$1"
+  local launcher="$2"
+  [[ -f "$launcher" ]] || return 0
+
+  {
+    (grep -Eo '\$APP_DIR/Contents/[^": ]+[.]dylib' "$launcher" 2>/dev/null || true) |
+      sed 's#^\$APP_DIR/Contents/##'
+    (grep -Eo '\$MACOS_DIR/[^": ]+[.]dylib' "$launcher" 2>/dev/null || true) |
+      sed 's#^\$MACOS_DIR/#MacOS/#'
+  } |
+    while IFS= read -r rel; do
+      local resolved="$app/Contents/$rel"
+      [[ -f "$resolved" ]] || continue
+      [[ "$resolved" == "$app/Contents/MacOS/"* ]] || continue
+      [[ "$(basename "$resolved")" == "SolariumFallback.dylib" ]] && continue
+      printf '%s\n' "$resolved"
+    done
+}
+
+detect_all_extra_dylibs() {
+  local app="$1"
+  local executable="$2"
+  local analysis="$3"
+  local current
+  current="$(current_executable "$app" "$executable")"
+
+  {
+    detect_extra_dylibs "$app" "$analysis"
+    detect_launcher_dylibs "$app" "$current"
+  } | awk '$0 ~ "^/.*[.]dylib$" && !seen[$0]++'
+}
+
+patcher_dylib_path() {
+  local app="$1"
+  echo "$app/Contents/Resources/SolariumFallback.dylib"
+}
+
+build_patcher() {
+  make -C "$ROOT" build
+}
+
+print_plan() {
+  local app="$1"
+  require_app "$app"
+
+  local executable current real analysis patcher
+  executable="$(bundle_executable_name "$app")"
+  current="$(current_executable "$app" "$executable")"
+  real="$(real_executable "$app" "$executable")"
+  analysis="$(analysis_executable "$app" "$executable")"
+  patcher="$(patcher_dylib_path "$app")"
+
+  [[ -f "$analysis" ]] || die "missing executable: $analysis"
+
+  echo "app=$app"
+  echo "bundle_id=$(bundle_identifier "$app")"
+  echo "version=$(bundle_version "$app")"
+  echo "executable=$executable"
+  echo "current_executable=$current"
+  echo "real_executable=$real"
+  echo "analysis_executable=$analysis"
+  echo "patcher_dylib=$patcher"
+  detect_all_extra_dylibs "$app" "$executable" "$analysis" | while IFS= read -r dylib; do
+    echo "extra_dylib=$dylib"
+  done
+}
+
+needs_sudo() {
+  local app="$1"
+  [[ -w "$app/Contents/MacOS" && -w "$app/Contents" ]] && return 1
+  return 0
+}
+
+run_privileged() {
+  local use_sudo="$1"
+  shift
+  if [[ "$use_sudo" == "1" ]]; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+quit_app() {
+  local app="$1"
+  local executable="$2"
+  local name
+  name="$(basename "$app" .app)"
+  osascript -e "tell application \"$name\" to quit" >/dev/null 2>&1 || true
+  pkill -f "$app/Contents/MacOS/$executable.real" >/dev/null 2>&1 || true
+  pkill -f "$app/Contents/MacOS/$executable" >/dev/null 2>&1 || true
+}
+
+write_launcher() {
+  local target="$1"
+  local real_name="$2"
+  shift 2
+  local extras=("$@")
+
+  {
+    echo '#!/bin/zsh'
+    echo 'set -euo pipefail'
+    echo
+    echo 'APP_DIR="$(cd "$(dirname "$0")/../.." && pwd)"'
+    echo 'PATCHERS=()'
+    for extra in "${extras[@]}"; do
+      local rel="${extra#*/Contents/}"
+      echo "PATCHERS+=(\"\$APP_DIR/Contents/$rel\")"
+    done
+    echo 'PATCHERS+=("$APP_DIR/Contents/Resources/SolariumFallback.dylib")'
+    echo 'export DYLD_INSERT_LIBRARIES="$(IFS=:; echo "${PATCHERS[*]}")${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"'
+    echo "exec \"\$APP_DIR/Contents/MacOS/$real_name\" \"\$@\""
+  } > "$target"
+  chmod 755 "$target"
+}
+
+install_app() {
+  local app="$1"
+  require_app "$app"
+  build_patcher
+  [[ -f "$BUILD" ]] || die "build failed: $BUILD"
+
+  local executable current real analysis backup_id backup use_sudo patcher
+  executable="$(bundle_executable_name "$app")"
+  current="$(current_executable "$app" "$executable")"
+  real="$(real_executable "$app" "$executable")"
+  analysis="$(analysis_executable "$app" "$executable")"
+  patcher="$(patcher_dylib_path "$app")"
+  [[ -f "$analysis" ]] || die "missing executable: $analysis"
+
+  local extra_output extras=()
+  extra_output="$(detect_all_extra_dylibs "$app" "$executable" "$analysis")"
+  [[ -z "$extra_output" ]] || extras=("${(@f)extra_output}")
+
+  use_sudo=0
+  if needs_sudo "$app"; then
+    use_sudo=1
+  fi
+
+  quit_app "$app" "$executable"
+  sleep 1
+
+  mkdir -p "$BACKUP_ROOT"
+  backup_id="$(bundle_identifier "$app")"
+  backup="$BACKUP_ROOT/${backup_id}.$(date +%Y%m%d%H%M%S).app"
+  run_privileged "$use_sudo" ditto "$app" "$backup"
+
+  run_privileged "$use_sudo" mkdir -p "$app/Contents/Resources"
+  if [[ ! -f "$real" ]]; then
+    run_privileged "$use_sudo" mv "$current" "$real"
+  fi
+
+  local launcher_tmp
+  launcher_tmp="$(mktemp)"
+  write_launcher "$launcher_tmp" "$executable.real" "${extras[@]}"
+  run_privileged "$use_sudo" cp "$launcher_tmp" "$current"
+  rm -f "$launcher_tmp"
+
+  run_privileged "$use_sudo" cp "$BUILD" "$patcher"
+  run_privileged "$use_sudo" chmod 755 "$current" "$real" "$patcher"
+  run_privileged "$use_sudo" rm -f "$app/Contents/MacOS/SolariumFallback.dylib"
+
+  run_privileged "$use_sudo" codesign -s - --force "$patcher"
+  run_privileged "$use_sudo" codesign -s - --force --entitlements "$ENTITLEMENTS" "$real"
+  run_privileged "$use_sudo" codesign -s - --force --deep "$app" >/dev/null 2>&1 || true
+
+  echo "Installed patch: $app"
+  echo "Backup: $backup"
+  if ((${#extras[@]})); then
+    printf 'Preserved extra dylibs:\n'
+    printf '  %s\n' "${extras[@]}"
+  fi
+}
+
+uninstall_app() {
+  local app="$1"
+  require_app "$app"
+  local id backup use_sudo
+  id="$(bundle_identifier "$app")"
+  backup="$(ls -dt "$BACKUP_ROOT"/${id}.*.app 2>/dev/null | head -1)"
+  [[ -n "$backup" && -d "$backup" ]] || die "no backup found for bundle id $id"
+
+  use_sudo=0
+  if needs_sudo "$app"; then
+    use_sudo=1
+  fi
+
+  quit_app "$app" "$(bundle_executable_name "$app")"
+  sleep 1
+  run_privileged "$use_sudo" rm -rf "$app"
+  run_privileged "$use_sudo" ditto "$backup" "$app"
+  echo "Restored $app from $backup"
+}
+
+[[ $# -eq 2 ]] || usage
+
+command="$1"
+app="$2"
+
+case "$command" in
+  plan) print_plan "$app" ;;
+  install) install_app "$app" ;;
+  uninstall) uninstall_app "$app" ;;
+  *) usage ;;
+esac

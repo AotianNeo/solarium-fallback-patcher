@@ -1,0 +1,9 @@
+.DS_Store
+build/
+dist/
+*.dSYM/
+*.log
+*.tmp
+*.bak
+*.backup
+*.app
